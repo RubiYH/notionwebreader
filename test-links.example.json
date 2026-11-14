@@ -1,0 +1,10 @@
+[
+  { "name": "cycle-a-b", "url": "", "recursive": true },
+  { "name": "depth-chain-a-b-c-d", "url": "", "recursive": true },
+  { "name": "long-page-over-limit", "url": "", "recursive": false },
+  { "name": "unpublished-page", "url": "", "recursive": false },
+  { "name": "public-figma-link", "url": "", "recursive": true, "read_external_links": true },
+  { "name": "mixed-blocks", "url": "", "recursive": true, "read_external_links": true },
+  { "name": "mixed-blocks-no-external", "url": "", "recursive": true, "read_external_links": false },
+  { "name": "full-page-database", "url": "", "recursive": false }
+]

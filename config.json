@@ -1,0 +1,8 @@
+{
+  "maxTokens": 20000,
+  "timeLimitSeconds": 30,
+  "allowlist": [
+    "^https://(www\\.)?github\\.com/",
+    "^https://(www\\.)?figma\\.com/"
+  ]
+}

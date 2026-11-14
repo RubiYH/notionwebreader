@@ -1,0 +1,23 @@
+{
+  "name": "notionwebreader",
+  "version": "0.1.0",
+  "description": "웹게시된 노션 페이지를 읽어 AI에게 텍스트로 돌려주는 MCP 서버",
+  "main": "src/server.js",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/server.js",
+    "test:live": "node scripts/live-check.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@mozilla/readability": "^0.6.0",
+    "js-tiktoken": "^1.0.21",
+    "jsdom": "^31.0.1",
+    "notion-client": "^8.0.8",
+    "zod": "^4.6.7"
+  }
+}
