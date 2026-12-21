@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { renderRecordMap, PLACEHOLDER_RE } from '../src/notion.js'
+import { fetchNotionPage, renderRecordMap, PLACEHOLDER_RE } from '../src/notion.js'
 
 const ROOT = '11111111-2222-3333-4444-555555555555'
 const OTHER = '22222222-3333-4444-5555-666666666666'
@@ -28,6 +28,47 @@ const recordMap = {
   collection_query: { c1: { v1: { collection_group_results: { blockIds: ['row1'] } } } },
   signed_urls: { img: 'https://file.notion.com/signed/x.png' },
 }
+
+test('optional collection and signed-file failures do not leak SDK diagnostics', async (t) => {
+  const logs = []
+  for (const level of ['warn', 'error', 'log']) t.mock.method(console, level, (...args) => logs.push(args))
+  const endpoints = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const endpoint = new URL(url).pathname.split('/').pop()
+    endpoints.push(endpoint)
+    assert.equal(options.retry, false)
+    if (endpoint === 'loadPageChunk') return Response.json({ recordMap })
+    return Response.json({ message: 'sensitive-marker' }, { status: 403 })
+  })
+  assert.equal((await fetchNotionPage(ROOT)).title, '주간 할 일 목록')
+  assert.ok(endpoints.includes('queryCollection'))
+  assert.ok(endpoints.includes('getSignedFileUrls'))
+  assert.deepEqual(logs, [])
+})
+
+test('cancelling a collection query prevents follow-up HTTP calls, even after SDK error handling', async (t) => {
+  const ctrl = new AbortController()
+  const calls = []
+  let sentSignal
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    const endpoint = new URL(url).pathname.split('/').pop()
+    calls.push(endpoint)
+    if (endpoint === 'loadPageChunk') return Response.json({ recordMap })
+    sentSignal = signal
+    ctrl.abort()
+    signal.throwIfAborted()
+  })
+  await assert.rejects(fetchNotionPage(ROOT, ctrl.signal), { name: 'AbortError' })
+  assert.equal(sentSignal.aborted, true)
+  assert.deepEqual(calls, ['loadPageChunk', 'queryCollection'])
+})
+
+test('a transient Notion failure cannot schedule retries past the response', async (t) => {
+  const upstream = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({}, { status: 503, headers: { 'retry-after': '0' } }))
+  await assert.rejects(fetchNotionPage(ROOT))
+  assert.equal(upstream.mock.callCount(), 1)
+})
 
 test('renders text blocks, to-dos, database rows', () => {
   const page = renderRecordMap(recordMap, ROOT)

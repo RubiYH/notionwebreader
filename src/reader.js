@@ -9,7 +9,20 @@ const SEPARATOR = '\n\n' + '='.repeat(40) + '\n\n'
 // Longest annotation; used while reading so the estimate never comes out low
 const ESTIMATE_ANNOTATION = ' [↩ 문서 99, 이미 읽음]'
 
-const shortReason = (e) => String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 200)
+// Only these locally written messages are safe to send to MCP clients.
+export class ReaderError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.code = code
+  }
+}
+
+function shortReason(error) {
+  if (error?.message?.startsWith('Notion page not found')) return 'Notion page not found'
+  if (error?.status === 429) return '노션 요청 한도 초과'
+  if (error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError') return '노션 응답 시간 초과'
+  return '노션 조회 실패'
+}
 
 function linkAddress(link) {
   const t = link.target
@@ -49,24 +62,30 @@ const header = ({ docCount, tokens, maxTokens, recursive, skippedCount, timedOut
 
 class TimeUp extends Error {}
 
-// Waits for `promise` until the deadline or until the caller goes away
-// (signal). The fetch itself is left to finish or time out on its own.
-async function untilDeadline(promise, deadline, signal) {
-  promise.catch(() => {}) // we may stop waiting; don't leave an unhandled rejection
+// Cancel the actual network operation. The race also bounds the wait for
+// dependencies that swallow an abort or don't implement cancellation.
+async function untilDeadline(start, deadline, signal) {
   const remaining = deadline - Date.now()
   if (remaining <= 0 || signal?.aborted) throw new TimeUp()
+  const controller = new AbortController()
   let timer
   let onAbort
   const stop = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new TimeUp()), remaining)
-    onAbort = () => reject(new TimeUp())
+    onAbort = () => {
+      reject(new TimeUp())
+      controller.abort()
+    }
+    timer = setTimeout(onAbort, remaining)
     signal?.addEventListener('abort', onAbort, { once: true })
   })
   try {
-    return await Promise.race([promise, stop])
+    const result = await Promise.race([start(controller.signal), stop])
+    if (Date.now() >= deadline || signal?.aborted) throw new TimeUp()
+    return result
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
+    controller.abort()
   }
 }
 
@@ -80,8 +99,8 @@ async function untilDeadline(promise, deadline, signal) {
  * @param {number} opts.timeLimitMs time budget for the whole call
  * @param {AbortSignal} [opts.signal] aborted when the caller disconnects
  * @param {(url: string) => boolean} opts.isAllowed allowlist check for non-Notion URLs
- * @param {(pageId: string) => Promise<{title, body, links, url}>} opts.fetchNotion
- * @param {(url: string, isAllowed) => Promise<{ok, title?, body?, url?, reason?}>} opts.fetchWeb
+ * @param {(pageId: string, signal: AbortSignal) => Promise<{title, body, links, url}>} opts.fetchNotion
+ * @param {(url: string, isAllowed, signal: AbortSignal) => Promise<{ok, title?, body?, url?, reason?}>} opts.fetchWeb
  */
 export async function readPublishedNotion(
   inputUrl,
@@ -94,10 +113,11 @@ export async function readPublishedNotion(
   }
   const rootId = isNotionUrl(inputUrl) ? notionPageIdFromUrl(inputUrl) : null
   if (!rootId) {
-    throw new Error('웹게시된 노션 페이지 주소가 아니에요. 예: https://<이름>.notion.site/<제목>-<32자리 ID>')
+    throw new ReaderError('invalid_url', '웹게시된 노션 페이지 주소가 아니에요. 예: https://<이름>.notion.site/<제목>-<32자리 ID>')
   }
   const deadline = Date.now() + timeLimitMs
   const timeLimitSec = Math.round(timeLimitMs / 100) / 10
+  const timeoutError = () => new ReaderError('timeout', `제한 시간(${timeLimitSec}초) 안에 페이지를 읽지 못했어요.`)
 
   const docs = [] // index + 1 = document number (read order)
   const docNumber = new Map() // key → document number
@@ -117,7 +137,7 @@ export async function readPublishedNotion(
   while (queue.length) {
     const item = queue.shift()
     if (outOfTime || Date.now() >= deadline || signal?.aborted) {
-      if (item.depth === 0) throw new Error(`제한 시간(${timeLimitSec}초) 안에 페이지를 읽지 못했어요.`)
+      if (item.depth === 0) throw timeoutError()
       outOfTime = true
       timedOut.add(item.key)
       continue
@@ -132,17 +152,17 @@ export async function readPublishedNotion(
     try {
       if (item.target.type === 'notion') {
         try {
-          page = await untilDeadline(fetchNotion(item.target.pageId), deadline, signal)
+          page = await untilDeadline((s) => fetchNotion(item.target.pageId, s), deadline, signal)
         } catch (e) {
           if (e instanceof TimeUp) throw e
           if (item.depth === 0) {
-            throw new Error(`노션 페이지를 읽지 못했어요. 웹에 게시된 페이지인지 확인해 주세요. (원인: ${shortReason(e)})`)
+            throw new ReaderError('notion', `노션 페이지를 읽지 못했어요. 웹에 게시된 페이지인지 확인해 주세요. (원인: ${shortReason(e)})`)
           }
           failed.set(item.key, shortReason(e))
           continue
         }
       } else {
-        const r = await untilDeadline(fetchWeb(item.target.url, isAllowed), deadline, signal)
+        const r = await untilDeadline((s) => fetchWeb(item.target.url, isAllowed, s), deadline, signal)
         if (!r.ok) {
           failed.set(item.key, r.reason)
           continue
@@ -151,7 +171,7 @@ export async function readPublishedNotion(
       }
     } catch (e) {
       if (!(e instanceof TimeUp)) throw e
-      if (item.depth === 0) throw new Error(`제한 시간(${timeLimitSec}초) 안에 페이지를 읽지 못했어요.`)
+      if (item.depth === 0) throw timeoutError()
       outOfTime = true
       timedOut.add(item.key)
       continue

@@ -223,15 +223,49 @@ export function renderRecordMap(rm, rootId) {
   }
 }
 
-// notion-client has no request timeout of its own; match web.js (15 s)
-const api = new NotionAPI({ ofetchOptions: { timeout: 15_000 } })
+// notion-client logs the page and collection IDs and the whole upstream
+// exception when optional enrichment fails. Return empty enrichment here
+// before its catch blocks run. Root page failures still propagate normally.
+class PublicNotionAPI extends NotionAPI {
+  constructor(signal) {
+    super({
+      ofetchOptions: {
+        // The library's retry sleeps (up to 120 s) are not abortable.
+        retry: false,
+        onRequest({ options }) {
+          signal?.throwIfAborted()
+          // ofetch ignores its timeout option when given an external signal.
+          const timeout = AbortSignal.timeout(15_000)
+          options.signal = signal ? AbortSignal.any([signal, timeout]) : timeout
+        },
+      },
+    })
+  }
+
+  async getCollectionData(...args) {
+    try {
+      const data = await super.getCollectionData(...args)
+      if (data?.recordMap && data.result) return data
+    } catch {}
+    return { recordMap: {}, result: {} }
+  }
+
+  async getSignedFileUrls(...args) {
+    try {
+      const data = await super.getSignedFileUrls(...args)
+      if (Array.isArray(data?.signedUrls)) return data
+    } catch {}
+    return { signedUrls: [] }
+  }
+}
 
 // For a grouped view ("group by category"), notion-client only asks for the
 // group names saved in the view settings, which can be stale (e.g. template
 // names), so rows in other groups come back missing. Re-ask the view we show
 // (the first one of each database block) without grouping.
-async function fillGroupedViews(rm) {
+async function fillGroupedViews(rm, api, signal) {
   for (const b of Object.values(rm.block ?? {}).map(unwrap)) {
+    signal?.throwIfAborted()
     if (b?.type !== 'collection_view' && b?.type !== 'collection_view_page') continue
     const cid = b.collection_id ?? b.format?.collection_pointer?.id
     const vid = b.view_ids?.[0]
@@ -242,19 +276,20 @@ async function fillGroupedViews(rm) {
       ...view,
       format: { ...view.format, collection_group_by: undefined, board_columns_by: undefined },
     }
-    try {
-      const data = await api.getCollectionData(cid, vid, flatView, { spaceId: b.space_id })
-      Object.assign(rm.block, data.recordMap?.block)
-      rm.notion_user = { ...rm.notion_user, ...data.recordMap?.notion_user }
-      rm.collection_query[cid] = { ...rm.collection_query[cid], [vid]: data.result?.reducerResults }
-    } catch {
-      // keep what notion-client returned
-    }
+    const data = await api.getCollectionData(cid, vid, flatView, { spaceId: b.space_id })
+    if (!data.result.reducerResults) continue
+    Object.assign(rm.block, data.recordMap.block)
+    rm.notion_user = { ...rm.notion_user, ...data.recordMap.notion_user }
+    rm.collection_query[cid] = { ...rm.collection_query[cid], [vid]: data.result.reducerResults }
   }
 }
 
-export async function fetchNotionPage(pageId) {
+export async function fetchNotionPage(pageId, signal) {
+  signal?.throwIfAborted()
+  const api = new PublicNotionAPI(signal)
   const rm = await api.getPage(pageId)
-  await fillGroupedViews(rm)
+  signal?.throwIfAborted()
+  await fillGroupedViews(rm, api, signal)
+  signal?.throwIfAborted()
   return { ...renderRecordMap(rm, pageId), url: notionUrlForId(pageId) }
 }

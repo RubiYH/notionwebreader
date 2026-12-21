@@ -15,6 +15,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@mozilla/readability": "^0.6.0",
+    "express": "^5.3.0",
     "js-tiktoken": "^1.0.21",
     "jsdom": "^31.0.1",
     "notion-client": "^8.0.8",

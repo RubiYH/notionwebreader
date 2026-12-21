@@ -1,6 +1,30 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { htmlToArticle, fetchWebPage } from '../src/web.js'
+
+test('cancelling a redirected web fetch closes a pending HTTP body', { timeout: 5000 }, async (t) => {
+  const streaming = Promise.withResolvers()
+  const server = createServer((req, res) => {
+    if (req.url === '/') return res.writeHead(302, { location: '/body' }).end()
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.write('<article>')
+    streaming.resolve({ closed: once(res, 'close') })
+  })
+  t.after(() => {
+    server.close()
+    server.closeAllConnections()
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const ctrl = new AbortController()
+  const pending = fetchWebPage(`http://127.0.0.1:${server.address().port}/`, () => true, ctrl.signal)
+  const { closed } = await streaming.promise
+  ctrl.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await closed
+})
 
 const README_PAGE = `<!doctype html><html><head><title>GitHub - a/b</title></head><body>
 <header><nav><a href="/">Home</a> <a href="/pricing">Pricing</a></nav></header>

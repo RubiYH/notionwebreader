@@ -93,14 +93,17 @@ export function htmlToArticle(html, url) {
 
 // isAllowed is checked on every redirect hop, so an allowed URL can't
 // bounce the server to an address outside the allowlist.
-export async function fetchWebPage(url, isAllowed) {
+export async function fetchWebPage(url, isAllowed, signal) {
   let current = url
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      if (!isAllowed(current)) throw new ReadError(`허용 목록 밖 주소로 이동함 (${current})`)
+      requestSignal.throwIfAborted()
+      if (!isAllowed(current)) throw new ReadError('허용 목록 밖 주소로 이동함')
       const res = await fetch(current, {
         redirect: 'manual',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: requestSignal,
         headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain;q=0.9' },
       })
       const location = res.headers.get('location')
@@ -119,6 +122,7 @@ export async function fetchWebPage(url, isAllowed) {
         throw new ReadError(`지원하지 않는 형식 (${type || '알 수 없음'})`)
       }
       const body = await readBodyLimited(res)
+      requestSignal.throwIfAborted()
       const { title, text } = type === 'text/plain' ? { title: current, text: body.trim() } : htmlToArticle(body, current)
       // e.g. Figma: an empty shell that only JavaScript fills in
       if (!text.trim()) throw new ReadError('내용 없음')
@@ -126,8 +130,9 @@ export async function fetchWebPage(url, isAllowed) {
     }
     throw new ReadError('리다이렉트가 너무 많음')
   } catch (e) {
+    signal?.throwIfAborted()
     if (e instanceof ReadError) return { ok: false, reason: e.message }
     if (e.name === 'TimeoutError') return { ok: false, reason: `응답 없음 (${TIMEOUT_MS / 1000}초)` }
-    return { ok: false, reason: `연결 실패 (${e.cause?.code ?? e.message})` }
+    return { ok: false, reason: '연결 실패' }
   }
 }
