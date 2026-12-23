@@ -16,7 +16,7 @@ if (!existsSync(FILE)) {
 const links = JSON.parse(readFileSync(FILE, 'utf8'))
 const config = loadConfig()
 const isAllowed = makeIsAllowed(config.allowlist)
-// Distinct "already read" targets (each also appears again in the link list)
+// Distinct "already read" targets across all inline references.
 const backRefs = (text) => new Set(text.match(/\[↩ 문서 \d+, 이미 읽음\]/g)).size
 
 for (const { name, url, recursive = false, read_external_links = false } of links) {

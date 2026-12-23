@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readPublishedNotion } from '../src/reader.js'
-import { placeholder } from '../src/notion.js'
+import { placeholder, renderRecordMap } from '../src/notion.js'
 import { makeIsAllowed } from '../src/links.js'
 import { countTokens } from '../src/tokens.js'
 
@@ -36,8 +36,9 @@ test('recursive: false reads only the given page', async () => {
   const r = await readPublishedNotion(url(1), opts({ fetchNotion }))
   assert.equal(r.documents, 1)
   assert.deepEqual(calls, [id(1)])
-  assert.match(r.text, /\[문서 1\] A/)
-  assert.doesNotMatch(r.text, /문서 2/)
+  assert.equal(r.text, '# [A](' + url(1) + ')\n\nA 본문\nL0')
+  assert.doesNotMatch(r.text, /문서 \d|예상 토큰|notionwebreader|링크·임베드/)
+  assert.equal(r.tokens, countTokens(r.text))
 })
 
 test('A ↔ B cycle: B\'s link back to A is replaced, not read again', async () => {
@@ -48,7 +49,7 @@ test('A ↔ B cycle: B\'s link back to A is replaced, not read again', async () 
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true }))
   assert.deepEqual(calls, [id(1), id(2)])
   assert.match(r.text, /L0 → \[문서 2\]/) // in A
-  assert.match(r.text, /\[문서 2\] B\n.*\n\(문서 1에서 링크됨\)/)
+  assert.match(r.text, /# \[문서 2\] \[B\]\(.*\)\n\(문서 1에서 링크됨\)/)
   assert.match(r.text, /L0 \[↩ 문서 1, 이미 읽음\]/) // in B
 })
 
@@ -62,7 +63,7 @@ test('depth limit 2: A → B → C is read, C → D is not', async () => {
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true }))
   assert.deepEqual(calls, [id(1), id(2), id(3)])
   assert.equal(r.documents, 3)
-  assert.doesNotMatch(r.text, /\] D/)
+  assert.doesNotMatch(r.text, /# \[문서 4\]/)
 })
 
 test('breadth-first: all depth-1 links before depth-2, forward links point ahead', async () => {
@@ -75,7 +76,7 @@ test('breadth-first: all depth-1 links before depth-2, forward links point ahead
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true }))
   assert.deepEqual(calls, [id(1), id(2), id(3), id(4)])
   // In B (doc 2): link to C (doc 3, read after B) is a forward reference
-  assert.match(r.text, /\[문서 2\] B[\s\S]*L1 → \[문서 3\]/)
+  assert.match(r.text, /\[문서 2\] \[B\][\s\S]*L1 → \[문서 3\]/)
 })
 
 test('allowlisted sites are read, others are left alone, failures are marked', async () => {
@@ -94,7 +95,7 @@ test('allowlisted sites are read, others are left alone, failures are marked', a
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, fetchWeb, recursive: true, readExternalLinks: true }))
   assert.deepEqual(webCalls, ['https://github.com/a/b', 'https://www.figma.com/design/X'])
   assert.match(r.text, /L0 → \[문서 2\]/)
-  assert.match(r.text, /\[문서 2\] README \(웹페이지\)/)
+  assert.match(r.text, /\[문서 2\] \[README\]\(.*\) \(웹페이지\)/)
   assert.match(r.text, /L1 \[읽지 못함: HTTP 403\]/)
   assert.match(r.text, /L2\n/) // example.com: no annotation
 })
@@ -111,7 +112,7 @@ test('read_external_links false (default): allowlisted sites are left as plain l
   assert.match(r.text, /L1 → \[문서 2\]/)
 })
 
-test('token budget: a page that does not fit stops reading; the rest are marked', async () => {
+test('a linked page exceeding the entire budget is skipped while later siblings are read', async () => {
   const big = '내용 '.repeat(3000)
   const { fetchNotion, calls } = fakeNotion({
     [id(1)]: { title: 'A', links: [{ pageId: id(2) }, { pageId: id(3) }] },
@@ -119,8 +120,24 @@ test('token budget: a page that does not fit stops reading; the rest are marked'
     [id(3)]: { title: 'C', links: [] },
   })
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true, maxTokens: 1000 }))
+  assert.equal(r.documents, 2)
+  assert.deepEqual(calls, [id(1), id(2), id(3)])
+  assert.match(r.text, /L0 \[읽지 않음: 토큰 한도\]/)
+  assert.match(r.text, /L1 → \[문서 2\]/)
+  assert.match(r.text, /C 본문/)
+  assert.equal(r.skipped, 1)
+  assert.ok(r.tokens <= 1000)
+})
+
+test('a cumulative token limit stops reading and marks the remaining links', async () => {
+  const { fetchNotion, calls } = fakeNotion({
+    [id(1)]: { title: 'A', text: 'a '.repeat(600), links: [{ pageId: id(2) }, { pageId: id(3) }] },
+    [id(2)]: { title: 'B', text: 'b '.repeat(600), links: [] },
+    [id(3)]: { title: 'C', links: [] },
+  })
+  const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true, maxTokens: 1000 }))
   assert.equal(r.documents, 1)
-  assert.deepEqual(calls, [id(1), id(2)]) // C is never fetched
+  assert.deepEqual(calls, [id(1), id(2)])
   assert.match(r.text, /L0 \[읽지 않음: 토큰 한도\]/)
   assert.match(r.text, /L1 \[읽지 않음: 토큰 한도\]/)
   assert.match(r.text, /토큰 한도 때문에 읽지 않은 링크: 2개/)
@@ -198,4 +215,40 @@ test('an unreadable linked Notion page is marked, reading continues', async () =
   const r = await readPublishedNotion(url(1), opts({ fetchNotion, recursive: true }))
   assert.match(r.text, /L0 \[읽지 못함: Notion page not found\]/)
   assert.match(r.text, /L1 → \[문서 2\]/)
+})
+
+test('a public child link is kept in place once and passed to recursive reads', async () => {
+  const calls = []
+  const fetchNotion = async (pageId, signal, sourceUrl) => {
+    calls.push(sourceUrl)
+    const page = { id: pageId, type: 'page', properties: { title: [['첫 문서']] }, content: [id(2)] }
+    const child = { id: id(2), type: 'page', properties: { title: [['둘째 문서']] } }
+    return renderRecordMap({ block: { [id(1)]: page, [id(2)]: child } }, pageId, sourceUrl)
+  }
+  const page = await readPublishedNotion(url(1), opts({ fetchNotion }))
+  assert.equal(page.text, '# [첫 문서](' + url(1) + ')\n\n📄 [둘째 문서](' + url(2) + ')')
+  const all = await readPublishedNotion(url(1), opts({ recursive: true, fetchNotion }))
+  assert.deepEqual(calls, [url(1), url(1), url(2)])
+  assert.ok(all.text.includes('📄 [둘째 문서](' + url(2) + ') → [문서 2]'))
+  assert.ok(all.text.includes('# [문서 2] [둘째 문서](' + url(2) + ')'))
+  assert.doesNotMatch(all.text, /[]|링크·임베드·이미지 목록|예상 토큰/)
+})
+
+test('clipping never returns a partial table record', async () => {
+  const table = '| 항목 | 금액 |\n| --- | --- |\n| 정상 | 123 |\n| 미완성 | ' + '23456789'.repeat(300) + ' |'
+  const { fetchNotion } = fakeNotion({ [id(1)]: { title: '예산', text: table, links: [] } })
+  const r = await readPublishedNotion(url(1), opts({ fetchNotion, maxTokens: 125 }))
+  assert.ok(r.text.includes('| 정상 | 123 |'))
+  assert.doesNotMatch(r.text, /미완성|23456/)
+  assert.equal(r.truncated, true)
+  assert.equal(r.tokens, countTokens(r.text))
+  assert.ok(r.tokens <= 125)
+})
+
+test('clipping closes a variable-length code fence before the warning', async () => {
+  const code = '````md\n```\n' + 'word '.repeat(200) + '\n````'
+  const { fetchNotion } = fakeNotion({ [id(1)]: { title: 'code', text: code, links: [] } })
+  const r = await readPublishedNotion(url(1), opts({ fetchNotion, maxTokens: 100 }))
+  assert.match(r.text, /\n````\n\n…\(여기서 잘림: 토큰 한도 100\)$/)
+  assert.ok(r.tokens <= 100)
 })

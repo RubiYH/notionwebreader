@@ -1,12 +1,12 @@
 // Reads a published Notion page, optionally following its links breadth-first
 // up to MAX_DEPTH, and builds the final text within the token budget.
-import { classifyTarget, isNotionUrl, notionPageIdFromUrl, notionUrlForId } from './links.js'
-import { PLACEHOLDER_RE } from './notion.js'
-import { countTokens, truncateToTokens, TOKENIZER } from './tokens.js'
+import { classifyTarget, isNotionUrl, notionPageIdFromUrl } from './links.js'
+import { markdownLink, PLACEHOLDER_RE } from './notion.js'
+import { countTokens, truncateToTokens } from './tokens.js'
 
 export const MAX_DEPTH = 2
-const SEPARATOR = '\n\n' + '='.repeat(40) + '\n\n'
-// Longest annotation; used while reading so the estimate never comes out low
+const SEPARATOR = '\n\n---\n\n'
+// Reserve space for link annotations before their final values are known.
 const ESTIMATE_ANNOTATION = ' [↩ 문서 99, 이미 읽음]'
 
 // Only these locally written messages are safe to send to MCP clients.
@@ -24,41 +24,48 @@ function shortReason(error) {
   return '노션 조회 실패'
 }
 
-function linkAddress(link) {
-  const t = link.target
-  return t.url ?? (t.pageId ? notionUrlForId(t.pageId) : t.media) ?? ''
+function renderDoc(doc, n, recursive, annotate) {
+  const number = recursive ? `[문서 ${n}] ` : ''
+  const title = markdownLink(doc.title, doc.url)
+  const head = `# ${number}${title}${doc.web ? ' (웹페이지)' : ''}`
+  const source = recursive && doc.from ? `\n(문서 ${doc.from}에서 링크됨)` : ''
+  const body = doc.body.replace(PLACEHOLDER_RE, (match, i) => {
+    const link = doc.links[Number(i)]
+    if (!link) return match
+    return recursive ? annotate(link, n) : ''
+  })
+  return body ? head + source + '\n\n' + body : head + source
 }
 
-function renderDoc(doc, n, annotate) {
-  const head = [`[문서 ${n}] ${doc.title}${doc.web ? ' (웹페이지)' : ''}`, `주소: ${doc.url}`]
-  if (doc.from) head.push(`(문서 ${doc.from}에서 링크됨)`)
-  const body = doc.body.replace(PLACEHOLDER_RE, (_, i) => annotate(doc.links[Number(i)], n))
-  const parts = [head.join('\n'), body]
-  if (doc.links.length) {
-    const seen = new Set()
-    const items = []
-    for (const link of doc.links) {
-      const addr = linkAddress(link)
-      const id = `${link.kind}|${addr}`
-      if (seen.has(id)) continue
-      seen.add(id)
-      const label = link.label && link.label !== addr ? `${link.label} (${addr})` : addr
-      items.push(`- [${link.kind}] ${label}${annotate(link, n)}`)
+// Never present a partial row (especially a cut number) as a complete record.
+// Balance our fenced code blocks so the truncation warning stays outside them.
+function cutMarkdown(text, budget) {
+  const cut = truncateToTokens(text, budget)
+  const start = cut.lastIndexOf('\n') + 1
+  const end = text.indexOf('\n', start)
+  const fullLine = text.slice(start, end < 0 ? undefined : end)
+  const complete = cut.length - start === fullLine.length
+  let fence = ''
+  for (const line of cut.slice(0, complete ? cut.length : start).split('\n')) {
+    if (fence) {
+      if (line.trimEnd() === fence) fence = ''
+    } else {
+      fence = line.match(/^[ >]*`{3,}/)?.[0] ?? ''
     }
-    parts.push('링크·임베드·이미지 목록:\n' + items.join('\n'))
   }
-  return parts.join('\n\n')
+  const before = cut.slice(0, start).trimEnd()
+  if (fence) {
+    const content = !complete && fullLine.trimEnd() === fence ? before : cut
+    return content + '\n' + fence
+  }
+  if (!complete && /^[ >]*`{3,}/.test(fullLine)) return before
+  if (/^[ >]*\| .* \|$/.test(fullLine)) {
+    const divider = /^[ >]*\|(?: --- \|)+$/
+    if (!complete && divider.test(fullLine)) return before.slice(0, before.lastIndexOf('\n')).trimEnd()
+    if (!complete || (end >= 0 && divider.test(text.slice(end + 1).split('\n', 1)[0]))) return before
+  }
+  return cut
 }
-
-const header = ({ docCount, tokens, maxTokens, recursive, skippedCount, timedOutCount, timeLimitSec }) =>
-  [
-    `notionwebreader · 문서 ${docCount}개 · 예상 토큰 약 ${tokens} / 한도 ${maxTokens} (${TOKENIZER} 기준)` +
-      (recursive ? ` · 재귀 깊이 ${MAX_DEPTH}` : ''),
-    skippedCount ? `토큰 한도 때문에 읽지 않은 링크: ${skippedCount}개` : null,
-    timedOutCount ? `시간 한도(${timeLimitSec}초) 때문에 읽지 않은 링크: ${timedOutCount}개` : null,
-  ]
-    .filter(Boolean)
-    .join('\n')
 
 class TimeUp extends Error {}
 
@@ -99,7 +106,7 @@ async function untilDeadline(start, deadline, signal) {
  * @param {number} opts.timeLimitMs time budget for the whole call
  * @param {AbortSignal} [opts.signal] aborted when the caller disconnects
  * @param {(url: string) => boolean} opts.isAllowed allowlist check for non-Notion URLs
- * @param {(pageId: string, signal: AbortSignal) => Promise<{title, body, links, url}>} opts.fetchNotion
+ * @param {(pageId: string, signal: AbortSignal, sourceUrl: string) => Promise<{title, body, links, url}>} opts.fetchNotion
  * @param {(url: string, isAllowed, signal: AbortSignal) => Promise<{ok, title?, body?, url?, reason?}>} opts.fetchWeb
  */
 export async function readPublishedNotion(
@@ -109,6 +116,7 @@ export async function readPublishedNotion(
   // The target a link would be followed to, or null if it never is
   const followTarget = (link) => {
     const t = link && classifyTarget(link.target, isAllowed)
+    if (t?.type === 'notion' && link.href) t.url = link.href
     return t && (t.type === 'notion' || readExternalLinks) ? t : null
   }
   const rootId = isNotionUrl(inputUrl) ? notionPageIdFromUrl(inputUrl) : null
@@ -126,11 +134,9 @@ export async function readPublishedNotion(
   const timedOut = new Set() // keys not read because the time limit ran out
   const rootKey = `notion:${rootId}`
   const seen = new Set([rootKey])
-  const queue = [{ key: rootKey, target: { type: 'notion', pageId: rootId }, depth: 0, from: null }]
+  const queue = [{ key: rootKey, target: { type: 'notion', pageId: rootId, url: inputUrl }, depth: 0, from: null }]
 
-  // Reserve room for the header line(s) at the top
-  const worstHeader = { docCount: 999, tokens: maxTokens, maxTokens, recursive, skippedCount: 999, timedOutCount: 999, timeLimitSec }
-  let used = countTokens(header(worstHeader)) + 2
+  let used = 0
   let stopped = false // token budget ran out
   let outOfTime = false
 
@@ -152,7 +158,7 @@ export async function readPublishedNotion(
     try {
       if (item.target.type === 'notion') {
         try {
-          page = await untilDeadline((s) => fetchNotion(item.target.pageId, s), deadline, signal)
+          page = await untilDeadline((s) => fetchNotion(item.target.pageId, s, item.target.url), deadline, signal)
         } catch (e) {
           if (e instanceof TimeUp) throw e
           if (item.depth === 0) {
@@ -187,11 +193,13 @@ export async function readPublishedNotion(
     }
     // Only links the reader could follow ever get an annotation
     const estimateAnnotate = (link) => (followTarget(link) ? ESTIMATE_ANNOTATION : '')
-    const estimate = countTokens(renderDoc(doc, docs.length + 1, estimateAnnotate)) + 10
-    // The first page is always kept (cut at the end if it alone is too big);
-    // after that, a page that doesn't fit stops the reading.
+    const estimate = recursive ? countTokens(renderDoc(doc, docs.length + 1, true, estimateAnnotate)) + 10 : 0
+    // Always keep the first page. A linked page that cannot fit even alone
+    // should not starve later siblings. Reaching the cumulative limit still
+    // stops all further fetches. Check without the annotation estimate.
     if (docs.length > 0 && used + estimate > maxTokens) {
-      stopped = true
+      const oversized = estimate > maxTokens && countTokens(renderDoc(doc, 1, false)) > maxTokens
+      stopped = !oversized
       skipped.add(item.key)
       continue
     }
@@ -222,26 +230,33 @@ export async function readPublishedNotion(
     if (timedOut.has(t.key)) return ' [읽지 않음: 시간 한도]'
     return ''
   }
-  let body = docs.map((d, i) => renderDoc(d, i + 1, annotate)).join(SEPARATOR)
-
-  const headerInfo = {
-    docCount: docs.length, tokens: maxTokens, maxTokens, recursive,
-    skippedCount: skipped.size, timedOutCount: timedOut.size, timeLimitSec,
-  }
-  const headerTokens = countTokens(header(headerInfo)) + 2
-  let truncated = false
-  if (headerTokens + countTokens(body) > maxTokens) {
+  const body = docs.map((d, i) => renderDoc(d, i + 1, recursive, annotate)).join(SEPARATOR)
+  // Keep warnings only when data is actually missing. Never prepend server metrics.
+  const warnings = []
+  if (skipped.size) warnings.push(`토큰 한도 때문에 읽지 않은 링크: ${skipped.size}개`)
+  if (timedOut.size) warnings.push(`시간 한도(${timeLimitSec}초) 때문에 읽지 않은 링크: ${timedOut.size}개`)
+  const footer = warnings.length ? '\n\n' + warnings.join('\n') : ''
+  let text = body + footer
+  let tokens = countTokens(text)
+  const truncated = tokens > maxTokens
+  if (truncated) {
     const marker = `\n\n…(여기서 잘림: 토큰 한도 ${maxTokens})`
-    body = truncateToTokens(body, maxTokens - headerTokens - countTokens(marker)) + marker
-    truncated = true
+    let room = maxTokens - countTokens(footer + marker)
+    while (tokens > maxTokens && room > 0) {
+      text = cutMarkdown(body, room) + footer + marker
+      tokens = countTokens(text)
+      room -= Math.max(1, tokens - maxTokens)
+    }
+    if (tokens > maxTokens) {
+      text = truncateToTokens(marker, maxTokens)
+      tokens = countTokens(text)
+    }
   }
-  const total = headerTokens + countTokens(body)
-  const text = header({ ...headerInfo, tokens: total }) + '\n\n' + body
 
   return {
     text,
     documents: docs.length,
-    tokens: countTokens(text),
+    tokens,
     truncated,
     skipped: skipped.size,
     timedOut: timedOut.size,

@@ -6,7 +6,7 @@ const CONFIG_PATH = new URL('../config.json', import.meta.url)
 export function loadConfig(path = CONFIG_PATH) {
   const raw = JSON.parse(readFileSync(path, 'utf8'))
 
-  // The summary header alone takes ~45 tokens, so tiny limits can't be honored
+  // Leave enough room for a title and a warning when a document is incomplete.
   const MIN_TOKENS = 100
   const maxTokens = raw.maxTokens
   if (!Number.isInteger(maxTokens) || maxTokens < MIN_TOKENS) {

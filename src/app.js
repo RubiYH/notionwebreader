@@ -16,10 +16,11 @@ function buildServer(config, isAllowed, connectionSignal) {
     {
       title: '웹게시된 노션 페이지 읽기',
       description:
-        '웹에 게시된(공개) 노션 페이지 주소를 받아 본문을 텍스트로 돌려줍니다. ' +
+        '웹에 게시된(공개) 노션 페이지의 본문을 블록 순서대로 Markdown으로 돌려줍니다. 링크는 본문에, 표는 행과 열로 표시합니다. ' +
+        '전체 페이지 데이터베이스는 부모 페이지에서 링크로 표시됩니다. 해당 링크를 직접 읽거나 재귀 탐색하면 표를 확인할 수 있습니다. ' +
         `recursive가 true면 페이지 안의 다른 노션 페이지 링크를 깊이 ${MAX_DEPTH}까지 따라가 함께 읽습니다. ` +
         'read_external_links도 true면 허용된 노션 외 웹사이트(예: GitHub)도 열어서 읽고, false면 그 링크는 그대로 남겨 둡니다. ' +
-        '결과는 [문서 N] 단위로 나뉘며, 이미 읽은 페이지로 가는 링크는 "[↩ 문서 N, 이미 읽음]"으로 표시됩니다. ' +
+        '재귀 탐색 결과는 [문서 N] 단위로 나뉘며, 이미 읽은 페이지로 가는 링크는 "[↩ 문서 N, 이미 읽음]"으로 표시됩니다. ' +
         `전체 결과는 약 ${config.maxTokens}토큰을 넘지 않고, 최대 ${config.timeLimitSeconds}초 안에 돌려줍니다.`,
       inputSchema: {
         url: z.string().describe('웹게시된 노션 페이지 주소 (예: https://<이름>.notion.site/<제목>-<페이지ID>)'),
